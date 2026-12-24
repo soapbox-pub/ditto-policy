@@ -52,6 +52,9 @@ pub fn judge(input: &Input, spam_domains: &[String]) -> Verdict {
     if input.event.kind == 1 && is_json_document(&input.event.content) {
         return Verdict::Reject("blocked: text notes must be text, not JSON".into());
     }
+    if input.event.kind == 1 && is_base64_blob(&input.event.content) {
+        return Verdict::Reject("blocked: text notes must be text, not encoded data".into());
+    }
     if names_spam_domain(&input.event.content, spam_domains) {
         return Verdict::Reject("blocked: links to spam sites are not allowed".into());
     }
@@ -116,6 +119,34 @@ fn is_json_document(text: &str) -> bool {
     let text = text.trim();
     (text.starts_with('{') || text.starts_with('['))
         && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
+/// The shortest base64 that's refused. Nearly all base64 this long has a `+`
+/// or `/` in it, and the bots' messages are mostly several times longer.
+const BASE64_MIN: usize = 100;
+
+/// Whether `text` is, in its entirety, one long run of standard base64. Bots
+/// use kind 1 to pass encrypted messages and files in pieces, thousands an
+/// hour. It isn't decoded, since the pieces needn't decode on their own.
+///
+/// It must have a `+` or `/`, and both cases and digits, which leaves alone
+/// what people do post: hex, bech32 (`nevent1…`, `lnbc…`), and tokens in
+/// URL-safe base64. Ecash (`cashuA…`, `scashA…`) is let through by name,
+/// since some wallets write it in the standard alphabet.
+fn is_base64_blob(text: &str) -> bool {
+    let text = text.trim();
+    let data = text.trim_end_matches('=');
+    let has = |test: fn(&u8) -> bool| data.as_bytes().iter().any(test);
+    text.len() >= BASE64_MIN
+        && !text.starts_with("cashu")
+        && !text.starts_with("scash")
+        && data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        && has(|b| matches!(b, b'+' | b'/'))
+        && has(u8::is_ascii_uppercase)
+        && has(u8::is_ascii_lowercase)
+        && has(u8::is_ascii_digit)
 }
 
 /// Whether `text` names one of `domains` or a subdomain of one, as a whole
@@ -336,6 +367,45 @@ mod tests {
             "gm",
         ] {
             assert_eq!(judge(&event(1, content)), Verdict::Accept, "{content}");
+        }
+    }
+
+    /// The start of a bot's note, tagged `xvd-stat`.
+    const BLOB: &str = "Sj7idhF1AqWWmW4zRpu1LzDEaT8BYkJGgQhbZPoGLp2e+iu5wiTBfnPqNFDEK03mhNCl6KRB2jbRqadmgnE2ofpMapbDr3g+IE5d0p0QFBg88e5hd6f01DUu1Dvy1x8V8kySz1Dynn0F";
+
+    #[test]
+    fn blocks_base64_notes() {
+        for content in [
+            BLOB.to_string(),
+            format!("  {BLOB}\n"),
+            format!("{BLOB}=="),
+            BLOB[..BASE64_MIN].to_string(),
+        ] {
+            assert!(
+                matches!(judge(&event(1, &content)), Verdict::Reject(_)),
+                "{content}"
+            );
+        }
+        assert_eq!(judge(&event(30078, BLOB)), Verdict::Accept);
+    }
+
+    #[test]
+    fn accepts_text_like_base64() {
+        for content in [
+            format!("my key: {BLOB}"),
+            format!("{BLOB} what is this?"),
+            format!("cashuA{BLOB}"),
+            format!("scashA{BLOB}"),
+            // URL-safe, as other tokens are.
+            BLOB.replace('+', "-").replace('/', "_"),
+            BLOB[..BASE64_MIN - 1].to_string(),
+            "0123456789abcdef".repeat(16),
+            format!("lnbc1{}", "qpzry9x8gf2tvdw0s3jn".repeat(10)),
+            format!("https://example.com/{BLOB}"),
+            "Ha".repeat(100),
+            "あ".repeat(100),
+        ] {
+            assert_eq!(judge(&event(1, &content)), Verdict::Accept, "{content}");
         }
     }
 
